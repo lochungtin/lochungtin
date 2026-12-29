@@ -1,7 +1,10 @@
-"""Update the commit and line counts in README.md from GitHub.
+"""Update the commit and line counts in README.md from GitHub, then commit and push it.
 
-    python update_stats.py             update README.md
+    python update_stats.py             update README.md, commit it and push
     python update_stats.py --dry-run   show the numbers without changing anything
+
+Only README.md is committed. If it has other edits you haven't committed, the numbers are updated
+but nothing is committed or pushed, so unfinished text is never published.
 
 Needs Python 3.9+, git, and the GitHub CLI logged in (`gh auth login`). No packages to install.
 
@@ -157,12 +160,17 @@ def replace_value(text, label, value):
     return pattern.sub(swap, text)
 
 
-def main():
-    parser = argparse.ArgumentParser(description="Update the GitHub stats in README.md")
-    parser.add_argument("--dry-run", action="store_true", help="show the numbers without changing README.md")
-    args = parser.parse_args()
-    sys.stdout.reconfigure(encoding="utf-8")
+def git(*args):
+    return run(["git", "-C", str(README.parent), *args], tries=1)
 
+
+def with_stats(text, commits, added, deleted):
+    text = replace_value(text, "Commits", f"{commits:,}")
+    return replace_value(text, "Lines of Code", f"{added - deleted:,} ({added:,}++, {deleted:,}--)")
+
+
+def collect():
+    """Return (commits, lines added, lines deleted) across all my repos."""
     pages = graphql(REPOS)
     uid, login = pages[0]["viewer"]["id"], pages[0]["viewer"]["login"]
     size = {r["nameWithOwner"]: r["diskUsage"] or 0 for p in pages for r in p["viewer"]["repositories"]["nodes"]}
@@ -204,24 +212,47 @@ def main():
 
     lines = [cache[oid] for oid, is_merge in commits.items() if not is_merge]
     added, deleted = sum(a for a, _ in lines), sum(d for _, d in lines)
-    stats = {
-        "Commits": f"{len(commits):,}",
-        "Lines of Code": f"{added - deleted:,} ({added:,}++, {deleted:,}--)",
-    }
-    for label, value in stats.items():
-        print(f"  {label}: {value}")
+    return len(commits), added, deleted
 
+
+def main():
+    parser = argparse.ArgumentParser(description="Update the GitHub stats in README.md, commit and push")
+    parser.add_argument("--dry-run", action="store_true", help="show the numbers without changing anything")
+    args = parser.parse_args()
+    sys.stdout.reconfigure(encoding="utf-8")
+
+    if not args.dry_run:
+        git("fetch", "-q")
+        if int(git("rev-list", "--count", "HEAD..@{upstream}")):
+            raise RuntimeError("GitHub has newer commits than this folder. Run `git pull` first, then try again.")
+
+    commits, added, deleted = collect()
     # Bytes in, bytes out, so line endings stay exactly as they are
-    old = new = README.read_bytes().decode("utf-8")
-    for label, value in stats.items():
-        new = replace_value(new, label, value)
+    old = README.read_bytes().decode("utf-8")
+    if with_stats(old, commits, added, deleted) == old:
+        print(f"README.md is already up to date ({commits:,} commits).")
+        return
+
+    commits += 1  # the commit that publishes this update counts too
+    new = with_stats(old, commits, added, deleted)
+    print(f"  Commits: {commits:,} (including this update)")
+    print(f"  Lines of Code: {added - deleted:,} ({added:,}++, {deleted:,}--)")
     if args.dry_run:
-        print("Dry run: README.md was not changed.")
-    elif new == old:
-        print("README.md is already up to date.")
-    else:
-        README.write_bytes(new.encode("utf-8"))
-        print("README.md updated.")
+        print("Dry run: nothing was changed.")
+        return
+    README.write_bytes(new.encode("utf-8"))
+
+    committed = git("show", "HEAD:./README.md")
+    if with_stats(committed, commits, added, deleted) != new.replace("\r\n", "\n"):
+        print("README.md updated, but not committed or pushed, because it has other edits you haven't committed.")
+        return
+    if git("status", "--porcelain", "--", "README.md"):
+        git("commit", "-q", "-m", "Update GitHub stats", "--", "README.md")
+    try:
+        git("push", "-q")
+    except RuntimeError as e:
+        raise RuntimeError(f"README.md is committed but could not be pushed. Run this again to retry. {e}")
+    print("README.md updated, committed and pushed.")
 
 
 if __name__ == "__main__":

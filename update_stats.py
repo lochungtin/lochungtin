@@ -1,4 +1,4 @@
-"""Update the commit and line counts in README.md from GitHub, then commit and push it.
+"""Update the GitHub stats, package counts and "As of" date in README.md, then commit and push it.
 
     python update_stats.py             update README.md, commit it and push
     python update_stats.py --dry-run   show the numbers without changing anything
@@ -11,7 +11,8 @@ Needs Python 3.9+, git, and the GitHub CLI logged in (`gh auth login`). No packa
 Counts the default branch of every repo you own or belong to, including private ones.
 Only source files count as code (see CODE and SKIP). Merge commits count as commits, not lines.
 Results are cached per commit outside this repo, so only the first run is slow.
-If any repo can't be read, nothing is written, so the README never gets a partial count.
+Package counts are the public packages of PYPI_USER on PyPI and NPM_ORG on npm.
+If any repo or package list can't be read, nothing is written, so the README never gets a partial count.
 """
 import argparse
 import hashlib
@@ -22,13 +23,19 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.request
+import xmlrpc.client
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from pathlib import Path
 
 README = Path(__file__).resolve().parent / "README.md"
 
 # Author names to count on commits that GitHub has not linked to any account
 ALIASES = {"lochungtin", "timothy lo"}
+
+PYPI_USER = "EnigmaOffline"  # https://pypi.org/user/EnigmaOffline/
+NPM_ORG = "enigmaoffline"  # https://www.npmjs.com/org/enigmaoffline
 
 # File types that count as code
 CODE = set(
@@ -147,6 +154,41 @@ def lines_from_api(repo, oid):
     raise RuntimeError(f"GitHub returned no file list for commit {oid[:8]}")
 
 
+def fetch(url, data=None, tries=3):
+    headers = {"Content-Type": "text/xml"} if data else {}
+    for attempt in range(tries):
+        try:
+            with urllib.request.urlopen(urllib.request.Request(url, data, headers), timeout=30) as r:
+                return r.read()
+        except OSError as e:  # includes HTTP errors and timeouts
+            error = e
+        if attempt < tries - 1:
+            time.sleep(3 * 2**attempt)
+    raise RuntimeError(f"could not read {url}: {error}")
+
+
+def count_packages():
+    """Return (PyPI packages, npm packages). Uses their APIs because the web pages block scripts."""
+    try:
+        reply = fetch("https://pypi.org/pypi", xmlrpc.client.dumps((PYPI_USER,), "user_packages").encode())
+        pypi = {name for _role, name in xmlrpc.client.loads(reply)[0][0]}
+        npm = json.loads(fetch(f"https://registry.npmjs.org/-/org/{NPM_ORG}/package"))
+    except (xmlrpc.client.Error, ValueError) as e:
+        raise RuntimeError(f"could not understand the package list: {e}")
+    if not pypi or not npm:
+        raise RuntimeError(f"no packages found on {'npm' if pypi else 'PyPI'}, so README.md was not changed")
+    return len(pypi), len(npm)
+
+
+def replace_date(text, day):
+    """Set the date in the GitHub Stats heading, keeping the line the same width."""
+    pattern = re.compile(r"\[GitHub Stats(?: \(As of [^)\r\n]*\))?\] ─+")
+    if len(pattern.findall(text)) != 1:
+        raise RuntimeError(f"expected exactly one [GitHub Stats] heading in {README.name}")
+    heading = f"[GitHub Stats (As of {day:%d-%m-%Y})] "
+    return pattern.sub(lambda m: heading.ljust(len(m[0]), "─"), text)
+
+
 def replace_value(text, label, value):
     """Swap the value on a dotted line, keeping the line the same width."""
     pattern = re.compile(rf"([├└]─ {re.escape(label)}: )(\.+ [^\r\n]*)")
@@ -164,9 +206,12 @@ def git(*args):
     return run(["git", "-C", str(README.parent), *args], tries=1)
 
 
-def with_stats(text, commits, added, deleted):
+def with_stats(text, day, commits, added, deleted, pypi, npm):
+    text = replace_date(text, day)
     text = replace_value(text, "Commits", f"{commits:,}")
-    return replace_value(text, "Lines of Code", f"{added - deleted:,} ({added:,}++, {deleted:,}--)")
+    text = replace_value(text, "Lines of Code", f"{added - deleted:,} ({added:,}++, {deleted:,}--)")
+    text = replace_value(text, "Packages.PyPI.Count", f"{pypi:,}")
+    return replace_value(text, "Packages.NPM.Count", f"{npm:,}")
 
 
 def collect():
@@ -216,7 +261,7 @@ def collect():
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Update the GitHub stats in README.md, commit and push")
+    parser = argparse.ArgumentParser(description="Update the stats in README.md, commit and push")
     parser.add_argument("--dry-run", action="store_true", help="show the numbers without changing anything")
     args = parser.parse_args()
     sys.stdout.reconfigure(encoding="utf-8")
@@ -226,24 +271,32 @@ def main():
         if int(git("rev-list", "--count", "HEAD..@{upstream}")):
             raise RuntimeError("GitHub has newer commits than this folder. Run `git pull` first, then try again.")
 
+    today = date.today()
+    pypi, npm = count_packages()
     commits, added, deleted = collect()
+
+    def updated(text):
+        return with_stats(text, today, commits, added, deleted, pypi, npm)
+
     # Bytes in, bytes out, so line endings stay exactly as they are
     old = README.read_bytes().decode("utf-8")
-    if with_stats(old, commits, added, deleted) == old:
+    committed = git("show", "HEAD:./README.md")
+    if updated(old) == old and updated(committed) == committed:
         print(f"README.md is already up to date ({commits:,} commits).")
         return
 
     commits += 1  # the commit that publishes this update counts too
-    new = with_stats(old, commits, added, deleted)
+    new = updated(old)
+    print(f"  As of: {today:%d-%m-%Y}")
     print(f"  Commits: {commits:,} (including this update)")
     print(f"  Lines of Code: {added - deleted:,} ({added:,}++, {deleted:,}--)")
+    print(f"  Packages: {pypi:,} on PyPI, {npm:,} on npm")
     if args.dry_run:
         print("Dry run: nothing was changed.")
         return
     README.write_bytes(new.encode("utf-8"))
 
-    committed = git("show", "HEAD:./README.md")
-    if with_stats(committed, commits, added, deleted) != new.replace("\r\n", "\n"):
+    if updated(committed) != new.replace("\r\n", "\n"):
         print("README.md updated, but not committed or pushed, because it has other edits you haven't committed.")
         return
     if git("status", "--porcelain", "--", "README.md"):
